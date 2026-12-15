@@ -56,10 +56,10 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 
 | 模組 | 職責 | 套件 |
 |---|---|---|
-| `google` | 授權、抓行程 | `reqwest`、`serde` |
+| `google` | 授權、抓行程 | `ureq`（系統 TLS）、`serde`、`sha2`、`getrandom` |
 | `outlook` | 讀寫專用資料夾 | `windows`（COM） |
 | `diff` | 算出新增／修改／刪除 | 無，純邏輯 |
-| `secret` | 存 refresh token | `keyring`（Windows 認證管理員） |
+| `secret` | 存 refresh token | `windows`（直接呼叫 Windows 認證管理員） |
 
 `diff` 不碰網路也不碰 Outlook，才能用單元測試蓋到所有情況。
 `outlook` 包成一個 trait，日後換成 Graph 只換這一塊。
@@ -80,6 +80,8 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 | 指令 | 作用 |
 |---|---|
 | `gcal-sync login` | 開瀏覽器授權，存 token |
+| `gcal-sync calendars` | 列出日曆和 ID |
+| `gcal-sync fetch <ID>` | 抓整個範圍，只印筆數（階段 2 核對用） |
 | `gcal-sync plan` | 只印出打算做什麼，不寫入 |
 | `gcal-sync sync` | 實際同步 |
 
@@ -123,9 +125,9 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 ### 階段 1：Rust 接 Outlook（風險最高，先做）
 
 - [ ] 連到已開啟的 Outlook；沒開就直接結束
-- [ ] 建立測試用行事曆資料夾
-- [ ] 新增一筆帶 Google ID 標記的行程，讀回、修改、刪除
-- [ ] 塞 500 筆，量讀回全部標記要多久
+- [x] 建立測試用行事曆資料夾
+- [x] 新增一筆帶 Google ID 標記的行程，讀回、修改、刪除（12-15 `stage1 crud` 全過）
+- [x] 塞 500 筆，量讀回全部標記要多久（12-15：寫入 3.9 秒，讀回 1.7／1.8 秒）
 
 通過條件：中文標題、時間、全天行程讀回都正確，500 筆讀取在 30 秒內。
 過不了就改用 C# 寫 Outlook 端，或改走 Graph。

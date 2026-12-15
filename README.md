@@ -1,7 +1,7 @@
 # gcal-sync
 
 Google 日曆 → 傳統版 Outlook 2024 單向同步。計畫見 `plan.md`。
-目前只有階段 1：確認 Rust 能讀寫 Outlook 行事曆。
+目前做到階段 2：能讀寫 Outlook 行事曆（stage1），能授權並抓 Google 行程（gcal-sync）。
 
 ## 建置
 
@@ -10,6 +10,8 @@ Google 日曆 → 傳統版 Outlook 2024 單向同步。計畫見 `plan.md`。
 ```
 cargo build --release
 ```
+
+建出兩個程式：`target\release\stage1.exe`、`target\release\gcal-sync.exe`。
 
 ## 階段 1 指令
 
@@ -39,3 +41,48 @@ cargo build --release
   防毒狀態不是「良好」時會跳安全提示，排程會卡住。
 - **全天行程寫 `Start`／`End`，不轉 UTC。** 先設 `AllDayEvent` 再設日期。
 - **COM 傳回的日期有浮點誤差。** 比對一律四捨五入到秒（`oledate::same_second`）。
+
+## 階段 2：Google 端
+
+### 一次性設定（Google Cloud 主控台，用公司帳號）
+
+1. 建一個專案。
+2. 「API 和服務 → 程式庫」搜尋 Google Calendar API，按「啟用」。
+3. 「Google Auth Platform → 品牌宣傳」填應用程式名稱和支援信箱；
+   「目標對象」選「內部」。內部不用加測試使用者，token 也不會 7 天過期。
+4. 「Google Auth Platform → 用戶端 → 建立用戶端」，類型選「電腦版應用程式」。
+   建立後的視窗直接按「下載 JSON」，之後可能看不到 secret。
+5. 下載的檔案改名成 `client_secret.json`，放到 `%APPDATA%\gcal-sync\`。
+
+### 指令
+
+| 指令 | 作用 | 會寫入嗎 |
+|---|---|---|
+| `gcal-sync login` | 開瀏覽器授權，token 存進 Windows 認證管理員 | 認證管理員 |
+| `gcal-sync calendars` | 列出日曆的權限、ID、名稱 | 不會 |
+| `gcal-sync fetch <日曆ID>` | 抓整個同步範圍，只印筆數 | 不會 |
+| `gcal-sync logout` | 刪掉本機的 token | 認證管理員 |
+
+權限只要「查看日曆」（`calendar.readonly`），改不了 Google 上的任何東西。
+token 存在認證管理員的 `gcal-sync/google`，`cmdkey /list:gcal-sync*` 看得到有沒有存。
+
+`fetch` 範圍是台北時間「今天往前 30 天 00:00」到「往後 180 天 00:00」，
+`singleEvents=true` 展開重複行程，只要一般行程（`eventTypes=default`）。
+任何一頁失敗就整個失敗，不印抓到一半的結果。
+輸出只有筆數：總數、一般／全天、跨日、已拒絕、略過、重複 ID，
+以及今天起 14 天每天碰到幾筆（跨日行程每天都算，和網頁版週檢視的格數一樣）。
+
+結束代碼：0 正常、1 有重複 ID、2 出錯。
+
+### 通過條件（plan.md 階段 2）
+
+- `fetch` 印的每天筆數，和 Google 日曆網頁版同一週逐日對得上。
+  網頁版若設定成「不顯示已拒絕的活動」，要扣掉括號裡已拒絕的筆數。
+- 重複 ID 是 0。
+
+### 地雷
+
+- **建立用戶端時選錯類型。** 選「網頁應用程式」會讀到 `web` 設定，程式會直接說要改選電腦版。
+- **同意畫面取消勾選日曆權限。** `login` 會報錯，不會存一個沒用的 token。
+- **授權被撤銷或管理員擋下內部應用程式。** `fetch` 會說 `invalid_grant`，
+  重跑 `login`；被擋就是 plan.md「內部應用程式可能被擋」那條。

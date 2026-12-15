@@ -1,1 +1,3 @@
 target/
+# Google 下載的用戶端設定檔，萬一放進專案資料夾也不會被 commit
+client_secret*.json

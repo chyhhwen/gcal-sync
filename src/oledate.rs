@@ -42,6 +42,38 @@ impl DateTime {
         let (year, month, day) = civil_from_days(days + EPOCH_DAYS);
         Self::new(year, month, day, secs / 3600, secs / 60 % 60, secs % 60)
     }
+
+    /// 1970-01-01 00:00 起算的秒數（整數運算，沒有浮點誤差）。
+    pub fn to_unix(self) -> i64 {
+        days_from_civil(self.year, self.month, self.day) * 86400
+            + i64::from(self.hour * 3600 + self.minute * 60 + self.second)
+    }
+
+    pub fn from_unix(secs: i64) -> Self {
+        let days = secs.div_euclid(86400);
+        let rest = secs.rem_euclid(86400) as u32;
+        let (year, month, day) = civil_from_days(days);
+        Self::new(year, month, day, rest / 3600, rest / 60 % 60, rest % 60)
+    }
+
+    pub fn add_seconds(self, secs: i64) -> Self {
+        Self::from_unix(self.to_unix() + secs)
+    }
+
+    pub fn add_days(self, days: i64) -> Self {
+        self.add_seconds(days * 86400)
+    }
+
+    /// 同一天的 00:00。
+    pub fn midnight(self) -> Self {
+        Self::new(self.year, self.month, self.day, 0, 0, 0)
+    }
+
+    /// 星期幾，0 是星期日。
+    pub fn weekday(self) -> u32 {
+        // 1970-01-01 是星期四
+        (days_from_civil(self.year, self.month, self.day) + 4).rem_euclid(7) as u32
+    }
 }
 
 impl std::fmt::Display for DateTime {
@@ -146,6 +178,27 @@ mod tests {
         assert_eq!(DateTime::from_ole(dt.to_ole()), dt);
         let next = DateTime::from_ole(dt.to_ole() + 1.0);
         assert_eq!((next.month, next.day), (3, 1));
+    }
+
+    #[test]
+    fn unix_seconds_and_days() {
+        assert_eq!(DateTime::new(1970, 1, 1, 0, 0, 0).to_unix(), 0);
+        let t = DateTime::new(2026, 12, 15, 10, 30, 5);
+        assert_eq!(DateTime::from_unix(t.to_unix()), t);
+        // 2026-12-15 10:30:05 UTC
+        assert_eq!(t.to_unix(), 1_797_330_605);
+        assert_eq!(
+            t.add_seconds(-11 * 3600),
+            DateTime::new(2026, 12, 14, 23, 30, 5)
+        );
+        assert_eq!(
+            DateTime::new(2026, 12, 31, 0, 0, 0).add_days(1),
+            DateTime::new(2027, 1, 1, 0, 0, 0)
+        );
+        assert_eq!(t.midnight(), DateTime::new(2026, 12, 15, 0, 0, 0));
+        // 2026-12-15 是星期二，1970-01-01 是星期四
+        assert_eq!(t.weekday(), 2);
+        assert_eq!(DateTime::new(1970, 1, 1, 0, 0, 0).weekday(), 4);
     }
 
     #[test]
