@@ -163,3 +163,186 @@ Google 沒變就不會被蓋回去；Google 一改就整筆覆寫。
 重開 Outlook 再跑一次要補齊。
 
 結束後 `stage1 cleanup` 會把整個 `gcal-sync-test` 移到「刪除的郵件」。
+
+## 階段 5：上線（記錄檔、排程）
+
+### 這個階段加了什麼
+
+- `sync` 每次都在記錄檔留一筆，`plan` 不寫。
+  檔案在 `%LOCALAPPDATA%\gcal-sync\logs\YYYY-MM.log`（台北時間，一個月一個檔，只往後加）。
+- 記錄只有結果、筆數、Google ID、錯誤訊息。不記標題、地點，也不記日曆 ID
+  （錯誤訊息裡出現日曆 ID 會換成 `<日曆>`）。
+- 新增 `gcal-sync-task.exe`：給工作排程器用。參數和 `gcal-sync` 一樣，
+  它在背景跑同一個資料夾裡的 `gcal-sync.exe`，不跳黑色視窗，結束代碼原樣傳回。
+  `gcal-sync.exe` 找不到或當掉時，由它補寫一筆記錄。
+
+記錄長這樣：
+
+```
+2026-12-15 12:30:05 結果=完成 google=12 outlook範圍內=11 新增=1 更新=0 刪除=0 不動=11 秒=1.2
+  新增 abc123…
+2026-12-15 12:40:03 結果=略過 秒=0.0
+  原因：Outlook 沒開，或權限層級和這個終端機不同（不要用系統管理員執行）
+```
+
+| 結果 | 意思 | 結束代碼 |
+|---|---|---|
+| 完成 | 正常，含沒有要寫的 | 0 |
+| 擋下 | 刪除保護，什麼都沒寫 | 1 |
+| 略過 | Outlook 沒開 | 2 |
+| 錯誤 | 其他錯誤，看「原因」 | 2 |
+
+Outlook 沒開時每次排程都會留一筆「略過」，這是正常的。
+
+### 1. 放到固定位置
+
+在專案資料夾 `cargo build --release` 之後：
+
+```powershell
+$bin = "$env:LOCALAPPDATA\gcal-sync\bin"
+New-Item -ItemType Directory -Force $bin | Out-Null
+Copy-Item .\target\release\gcal-sync.exe $bin
+Copy-Item .\target\release\gcal-sync-task.exe $bin
+Get-ChildItem $bin
+```
+
+`Get-ChildItem` 要看到兩個 exe。之後改了程式，重新 build 再跑這兩行 `Copy-Item`
+（排程正在跑的那幾秒會複製失敗，再跑一次就好）。
+
+### 2. 先用測試資料夾試背景執行
+
+`gcal-sync-task.exe` 沒有視窗，PowerShell 的 `&` 不會等它，要用 `Start-Process -Wait`：
+
+```powershell
+$cal = "<測試日曆 ID>"
+$a = "sync", $cal, "gcal-sync-test"
+$t = "$bin\gcal-sync-task.exe"
+$p = Start-Process $t -ArgumentList $a -Wait -PassThru
+$p.ExitCode
+$log = "$env:LOCALAPPDATA\gcal-sync\logs"
+Get-Content "$log\*.log" -Encoding UTF8 -Tail 5
+```
+
+通過：沒跳出黑色視窗、`ExitCode` 是 0、記錄最後一行是「結果=完成」。
+再關掉 Outlook 跑一次 `Start-Process` 那兩行：`ExitCode` 是 2、記錄是「結果=略過」。
+（這也順便驗了階段 1 的「沒開就直接結束」。）
+
+### 3. 換正式日曆
+
+自己的主日曆 ID 用 `primary` 就好，Google 認得，排程參數和記錄裡就不會出現電子郵件。
+資料夾名稱自己取（下面用「Google 日曆」當例子），`sync` 第一次有東西要新增時才建立。
+
+```powershell
+$exe = "$bin\gcal-sync.exe"
+$cal = "primary"
+$folder = "Google 日曆"
+& $exe plan $cal $folder
+```
+
+`plan` 應該是：Google 筆數合理、資料夾不存在、新增 = Google 筆數、刪除 0。
+看過沒問題再 `& $exe sync $cal $folder`，到 Outlook 對幾筆（一般、全天、跨日、重複）。
+
+### 4. 註冊排程
+
+每 10 分鐘一次（plan.md 的架構），只在你登入時跑，一般權限。
+先組好、看過，再註冊。開了新的 PowerShell 視窗的話，先把變數設回來：
+
+```powershell
+$bin = "$env:LOCALAPPDATA\gcal-sync\bin"
+$log = "$env:LOCALAPPDATA\gcal-sync\logs"
+$cal = "primary"
+$folder = "Google 日曆"
+```
+
+```powershell
+$t = "$bin\gcal-sync-task.exe"
+$arg = "sync $cal `"$folder`""
+$act = New-ScheduledTaskAction -Execute $t -Argument $arg
+$int = New-TimeSpan -Minutes 10
+$trg = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval $int
+$me = "$env:USERDOMAIN\$env:USERNAME"
+$who = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive
+$set = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew
+$set.ExecutionTimeLimit = "PT5M"
+$set.DisallowStartIfOnBatteries = $false
+$set.StopIfGoingOnBatteries = $false
+$task = New-ScheduledTask -Action $act -Trigger $trg -Settings $set
+$task.Principal = $who
+```
+
+註冊前核對（還沒生效）：
+
+```powershell
+$task.Actions | Format-List Execute, Arguments
+$task.Triggers.Repetition | Format-List Interval, Duration
+$task.Principal | Format-List UserId, LogonType, RunLevel
+$task.Settings | Format-List ExecutionTimeLimit, MultipleInstances
+```
+
+應該看到：
+
+| 欄位 | 值 |
+|---|---|
+| Arguments | `sync primary "Google 日曆"`（引號要在） |
+| Interval | `PT10M` |
+| Duration | 空白（= 一直重複；有值代表時間到就停） |
+| LogonType | `Interactive`（只在登入時跑） |
+| RunLevel | `Limited`（不以系統管理員執行） |
+| ExecutionTimeLimit | `PT5M` |
+| MultipleInstances | `IgnoreNew` |
+
+Duration 有值的話（舊版 Windows 可能是 `P1D`，一天後就停），
+跑 `$task.Triggers[0].Repetition.Duration = ""` 再核對一次。
+
+都對再註冊、馬上跑一次：
+
+```powershell
+Register-ScheduledTask -TaskName gcal-sync -InputObject $task
+Start-ScheduledTask gcal-sync
+Get-ScheduledTaskInfo gcal-sync | Format-List LastRunTime, LastTaskResult
+Get-Content "$log\*.log" -Encoding UTF8 -Tail 3
+```
+
+`LastTaskResult` 0 是完成、1 是擋下、2 是略過或錯誤，267009 是還在跑（等幾秒再查）。
+
+兩個設定是我選的，不要可以拿掉：
+
+- 電池那兩行：筆電拔電源也照跑。預設是拔電源就不跑。
+- `ExecutionTimeLimit` 5 分鐘：正常一次幾秒，卡住超過 5 分鐘就由排程器結束。
+
+### 5. 連續一週看記錄
+
+```powershell
+Get-Content "$log\*.log" -Encoding UTF8 -Tail 20
+Select-String "結果=(錯誤|擋下)" "$log\*.log" -Encoding UTF8
+```
+
+第二行沒有輸出就是這段期間沒出錯也沒被擋。每天在 Google 改一筆，
+10 分鐘內 Outlook 要跟上，記錄裡要有那筆的 ID。
+
+### 移除
+
+照順序做（`logout` 要用到 exe，所以先登出再刪檔案）：
+
+```powershell
+$bin = "$env:LOCALAPPDATA\gcal-sync\bin"
+Unregister-ScheduledTask -TaskName gcal-sync -Confirm:$false
+& "$bin\gcal-sync.exe" logout
+cmdkey /list | Select-String gcal-sync
+```
+
+`cmdkey` 那行沒輸出，代表本機的 token 已刪。再刪檔案，刪前先看裡面是什麼：
+
+```powershell
+Get-ChildItem -Recurse "$env:LOCALAPPDATA\gcal-sync" | Select FullName
+Get-ChildItem "$env:APPDATA\gcal-sync" | Select FullName
+Remove-Item -Recurse "$env:LOCALAPPDATA\gcal-sync"
+Remove-Item -Recurse "$env:APPDATA\gcal-sync"
+```
+
+最後三件手動做：
+
+1. Outlook：在行事曆清單對專用資料夾按右鍵刪除（會進「刪除的郵件」）。
+2. Google：到 Google 帳戶的「安全性」→「第三方應用程式和服務」，移除這個程式的存取權。
+   `logout` 只刪本機的 token，Google 那邊的授權要在這裡撤銷。
+3. 要連 Google Cloud 專案一起收掉：到主控台刪掉 OAuth 用戶端，或關閉整個專案。

@@ -8,7 +8,8 @@
 //!                              比對 Google 和 Outlook 預設行事曆底下的資料夾，
 //!                              只印打算做什麼，不寫入（階段 3）
 //!   gcal-sync sync <日曆ID> <資料夾>
-//!                              同上，然後實際寫入那個資料夾（階段 4）
+//!                              同上，然後實際寫入那個資料夾（階段 4），
+//!                              並在 %LOCALAPPDATA%\gcal-sync\logs 留一筆記錄（階段 5）
 //!
 //! 用戶端設定檔放在 %APPDATA%\gcal-sync\client_secret.json。
 //! 輸出不印行程標題和地點（日曆清單的名稱除外）。
@@ -31,7 +32,7 @@ mod win {
 
     use gcal_sync::google::{self, Client, Range};
     use gcal_sync::google_http::{self as gh, Http};
-    use gcal_sync::secret;
+    use gcal_sync::{runlog, secret};
 
     const USAGE: &str = "用法：gcal-sync login | logout | calendars | fetch <日曆ID>\n\
                          \x20     gcal-sync plan|sync <日曆ID> <Outlook 資料夾名稱>";
@@ -49,8 +50,14 @@ mod win {
                 Some(id) => fetch(id),
                 None => Err(format!("{USAGE}\n日曆 ID 先用 gcal-sync calendars 查")),
             },
-            Some(cmd @ ("plan" | "sync")) => match (args.get(1), args.get(2)) {
-                (Some(id), Some(folder)) => plan_or_sync(id, folder, cmd == "sync"),
+            Some("plan") => match (args.get(1), args.get(2)) {
+                (Some(id), Some(folder)) => {
+                    plan_or_sync(id, folder, false, &mut runlog::Record::default())
+                }
+                _ => Err(USAGE.to_string()),
+            },
+            Some("sync") => match (args.get(1), args.get(2)) {
+                (Some(id), Some(folder)) => sync_logged(id, folder),
                 _ => Err(USAGE.to_string()),
             },
             _ => Err(USAGE.to_string()),
@@ -176,8 +183,29 @@ mod win {
         Ok(0)
     }
 
+    /// sync，不管結果如何都在記錄檔留一筆。記錄檔寫不進去只提醒，不改結束代碼。
+    fn sync_logged(calendar_id: &str, folder_name: &str) -> Result<i32, String> {
+        let started = Instant::now();
+        let mut rec = runlog::Record::default();
+        let outcome = plan_or_sync(calendar_id, folder_name, true, &mut rec);
+        rec.field("秒", format!("{:.1}", started.elapsed().as_secs_f64()));
+        let text = rec.render(google::now_utc(), &outcome, &[calendar_id]);
+        if let Err(e) =
+            runlog::default_dir().and_then(|dir| runlog::append(&dir, google::now_utc(), &text))
+        {
+            eprintln!("（記錄檔沒寫成：{e}）");
+        }
+        outcome
+    }
+
     /// `write` 為 false 是 plan（只讀），true 是 sync（照比對結果寫入）。
-    fn plan_or_sync(calendar_id: &str, folder_name: &str, write: bool) -> Result<i32, String> {
+    /// `rec` 收集要寫進記錄檔的筆數和 Google ID（只有 sync 會真的寫出去）。
+    fn plan_or_sync(
+        calendar_id: &str,
+        folder_name: &str,
+        write: bool,
+        rec: &mut runlog::Record,
+    ) -> Result<i32, String> {
         use gcal_sync::com::Dispatch;
         use gcal_sync::diff::{self, DeleteReason, Existing};
         use gcal_sync::google::{Event, Timing};
@@ -188,9 +216,10 @@ mod win {
         let ol = match Outlook::connect() {
             Ok(o) => o,
             Err(ConnectError::NotRunning) => {
+                rec.skipped = true;
                 return Err(
                     "Outlook 沒開，或權限層級和這個終端機不同（不要用系統管理員執行）".into(),
-                )
+                );
             }
             Err(ConnectError::Com(e)) => return Err(format!("連 Outlook 失敗：{e}")),
         };
@@ -235,6 +264,12 @@ mod win {
         }
 
         let p = diff::plan(&got.events, &existing, &range)?;
+        rec.field("google", got.events.len());
+        rec.field("outlook範圍內", p.outlook_in_range);
+        rec.field("新增", p.create.len());
+        rec.field("更新", p.update.len());
+        rec.field("刪除", p.delete.len());
+        rec.field("不動", p.unchanged);
         let dup = p
             .delete
             .iter()
@@ -362,6 +397,7 @@ mod win {
             outlook::update(&handles[*i], &to_new(e))
                 .map_err(|err| stop("更新", &e.id, err, created, updated, deleted))?;
             updated += 1;
+            rec.item("更新", &e.id);
         }
         if !p.create.is_empty() {
             let target = match &folder {
@@ -375,13 +411,18 @@ mod win {
                 outlook::create(&target, &to_new(e))
                     .map_err(|err| stop("新增", &e.id, err, created, updated, deleted))?;
                 created += 1;
+                rec.item("新增", &e.id);
             }
         }
-        for (i, _) in &p.delete {
+        for (i, why) in &p.delete {
             let id = &existing[*i].sync_id;
             outlook::delete(&handles[*i])
                 .map_err(|err| stop("刪除", id, err, created, updated, deleted))?;
             deleted += 1;
+            match why {
+                DeleteReason::GoneFromGoogle => rec.item("刪除", id),
+                DeleteReason::Duplicate => rec.item("刪除（重複）", id),
+            }
         }
         println!(
             "已寫入：新增 {created}、更新 {updated}、刪除 {deleted}（{:.1} 秒）。\
