@@ -647,6 +647,51 @@ fn check_date(year: i32, month: u32, day: u32, s: &str) -> Result<()> {
     Ok(())
 }
 
+// ───────────── 分頁 ─────────────
+
+/// 安全上限：正常一頁就抓完，超過多半是分頁迴圈出錯。
+pub const MAX_PAGES: usize = 100;
+
+pub struct Fetched {
+    pub events: Vec<Event>,
+    pub pages: usize,
+    /// 已取消、或不是一般行程（生日、工作地點等）而略過的筆數
+    pub skipped: usize,
+}
+
+/// 一頁一頁抓到沒有 `nextPageToken` 為止。`get_page` 收到上一頁給的 token。
+///
+/// 任何一頁失敗就整個失敗，不回傳抓到一半的結果：
+/// 只抓到一半就拿去比對，沒抓到的會被當成已刪除（plan.md「不能違反的」）。
+pub fn collect_pages(
+    mut get_page: impl FnMut(Option<&str>) -> Result<EventsPage>,
+) -> Result<Fetched> {
+    let mut out = Fetched {
+        events: Vec::new(),
+        pages: 0,
+        skipped: 0,
+    };
+    let mut token: Option<String> = None;
+    loop {
+        if out.pages >= MAX_PAGES {
+            return Err(format!("超過 {MAX_PAGES} 頁還沒抓完，停止"));
+        }
+        let n = out.pages + 1;
+        let page = get_page(token.as_deref()).map_err(|e| format!("第 {n} 頁失敗：{e}"))?;
+        out.pages = n;
+        for raw in page.items {
+            match normalize(raw)? {
+                Some(e) => out.events.push(e),
+                None => out.skipped += 1,
+            }
+        }
+        match page.next_page_token {
+            Some(t) if !t.is_empty() => token = Some(t),
+            _ => return Ok(out),
+        }
+    }
+}
+
 // ───────────── 筆數統計（階段 2 人工核對用，不印標題） ─────────────
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -718,7 +763,7 @@ pub fn summarize(events: &[Event], from_day: DateTime, days: i64) -> Summary {
 }
 
 /// 台北時間的 [開始, 結束)，以「把台北時間當 UTC」的秒數表示。
-fn local_span(t: Timing) -> (i64, i64) {
+pub fn local_span(t: Timing) -> (i64, i64) {
     match t {
         Timing::Timed { start_utc, end_utc } => (
             start_utc.to_unix() + TAIPEI_OFFSET_SECS,
@@ -1114,6 +1159,63 @@ mod tests {
             ]
         );
         assert_eq!(weekday_zh(day), "二");
+    }
+
+    fn page(json: &str) -> Result<EventsPage> {
+        Ok(serde_json::from_str(json).unwrap())
+    }
+
+    const ONE: &str = r#"{"id":"ID","status":"confirmed",
+        "start":{"date":"2026-12-25"},"end":{"date":"2026-12-26"}}"#;
+
+    #[test]
+    fn pages_are_followed_until_no_token() {
+        let mut seen = Vec::new();
+        let got = collect_pages(|tok| {
+            seen.push(tok.map(str::to_string));
+            match tok {
+                None => page(&format!(
+                    r#"{{"items":[{}],"nextPageToken":"p2"}}"#,
+                    ONE.replace("ID", "a")
+                )),
+                Some("p2") => page(&format!(
+                    r#"{{"items":[{},{{"id":"x","status":"cancelled"}}],"nextPageToken":""}}"#,
+                    ONE.replace("ID", "b")
+                )),
+                Some(other) => panic!("{other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, vec![None, Some("p2".to_string())]);
+        assert_eq!(got.pages, 2);
+        assert_eq!(got.skipped, 1);
+        let ids: Vec<_> = got.events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_failed_page_fails_everything() {
+        // 第 2 頁失敗：不能拿第 1 頁的結果去比對
+        let err = collect_pages(|tok| match tok {
+            None => page(&format!(
+                r#"{{"items":[{}],"nextPageToken":"p2"}}"#,
+                ONE.replace("ID", "a")
+            )),
+            Some(_) => Err("Google 日曆 API 回 HTTP 503".into()),
+        })
+        .err()
+        .unwrap();
+        assert!(err.starts_with("第 2 頁失敗"), "{err}");
+        // 某一筆看不懂也一樣整個失敗
+        let err = collect_pages(|_| page(r#"{"items":[{"id":"z"}]}"#))
+            .err()
+            .unwrap();
+        assert!(err.contains('z'));
+        // 分頁迴圈停不下來
+        let err = collect_pages(|_| page(r#"{"items":[],"nextPageToken":"again"}"#))
+            .err()
+            .unwrap();
+        assert!(err.contains("頁還沒抓完"));
     }
 
     #[test]

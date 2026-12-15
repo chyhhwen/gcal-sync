@@ -82,7 +82,7 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 | `gcal-sync login` | 開瀏覽器授權，存 token |
 | `gcal-sync calendars` | 列出日曆和 ID |
 | `gcal-sync fetch <ID>` | 抓整個範圍，只印筆數（階段 2 核對用） |
-| `gcal-sync plan` | 只印出打算做什麼，不寫入 |
+| `gcal-sync plan <ID> <資料夾>` | 只印出打算做什麼，不寫入 |
 | `gcal-sync sync` | 實際同步 |
 
 ## 同步規則
@@ -140,8 +140,8 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 
 ### 階段 3：比對
 
-- [ ] 實作 `diff` 和上面五種情況的單元測試
-- [ ] 測試刪除保護：分頁失敗、大量刪除
+- [x] 實作 `diff` 和上面五種情況的單元測試（12-15）
+- [x] 測試刪除保護：分頁失敗、大量刪除（12-15 單元測試；實機見 README）
 - [ ] `plan` 印出結果，確認沒有寫入
 
 ### 階段 4：寫入測試資料夾

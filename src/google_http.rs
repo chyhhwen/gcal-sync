@@ -9,13 +9,11 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
 
 use crate::google::{
-    self, api_error, normalize, CalendarEntry, CalendarListPage, Client, Event, EventsPage, Range,
-    Result, TokenResponse,
+    self, api_error, CalendarEntry, CalendarListPage, Client, EventsPage, Fetched, Range, Result,
+    TokenResponse, MAX_PAGES,
 };
 
 const BODY_LIMIT: u64 = 50 * 1024 * 1024;
-/// 安全上限：正常一頁就抓完，超過多半是分頁迴圈出錯。
-const MAX_PAGES: usize = 100;
 
 pub struct Http {
     agent: Agent,
@@ -137,49 +135,19 @@ pub fn list_calendars(http: &Http, access_token: &str) -> Result<Vec<CalendarEnt
     Err(format!("日曆清單超過 {MAX_PAGES} 頁，停止"))
 }
 
-pub struct Fetched {
-    pub events: Vec<Event>,
-    pub pages: usize,
-    /// 已取消、或不是一般行程（生日、工作地點等）而略過的筆數
-    pub skipped: usize,
-}
-
-/// 抓整個範圍。任何一頁失敗就整個失敗，不回傳抓到一半的結果：
-/// 只抓到一半就拿去比對，沒抓到的會被當成已刪除。
+/// 抓整個範圍。任何一頁失敗就整個失敗（見 `google::collect_pages`）。
 pub fn fetch_events(
     http: &Http,
     access_token: &str,
     calendar_id: &str,
     range: &Range,
 ) -> Result<Fetched> {
-    let mut out = Fetched {
-        events: Vec::new(),
-        pages: 0,
-        skipped: 0,
-    };
-    let mut page_token: Option<String> = None;
-    loop {
-        if out.pages >= MAX_PAGES {
-            return Err(format!("超過 {MAX_PAGES} 頁還沒抓完，停止"));
-        }
-        let n = out.pages + 1;
-        let url = google::events_url(calendar_id, range, page_token.as_deref());
+    google::collect_pages(|page_token| {
+        let url = google::events_url(calendar_id, range, page_token);
         let (status, body) = http.get(&url, access_token)?;
         if status != 200 {
-            return Err(format!("第 {n} 頁失敗：{}", api_error(status, &body)));
+            return Err(api_error(status, &body));
         }
-        let page: EventsPage =
-            serde_json::from_str(&body).map_err(|e| format!("第 {n} 頁看不懂：{e}"))?;
-        out.pages = n;
-        for raw in page.items {
-            match normalize(raw)? {
-                Some(e) => out.events.push(e),
-                None => out.skipped += 1,
-            }
-        }
-        match page.next_page_token {
-            Some(t) if !t.is_empty() => page_token = Some(t),
-            _ => return Ok(out),
-        }
-    }
+        serde_json::from_str::<EventsPage>(&body).map_err(|e| format!("回應看不懂：{e}"))
+    })
 }

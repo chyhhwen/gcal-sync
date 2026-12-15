@@ -1,7 +1,7 @@
 # gcal-sync
 
 Google 日曆 → 傳統版 Outlook 2024 單向同步。計畫見 `plan.md`。
-目前做到階段 2：能讀寫 Outlook 行事曆（stage1），能授權並抓 Google 行程（gcal-sync）。
+目前做到階段 3：能讀寫 Outlook 行事曆（stage1）、授權並抓 Google 行程、比對出打算做什麼（gcal-sync）。
 
 ## 建置
 
@@ -61,6 +61,7 @@ cargo build --release
 | `gcal-sync login` | 開瀏覽器授權，token 存進 Windows 認證管理員 | 認證管理員 |
 | `gcal-sync calendars` | 列出日曆的權限、ID、名稱 | 不會 |
 | `gcal-sync fetch <日曆ID>` | 抓整個同步範圍，只印筆數 | 不會 |
+| `gcal-sync plan <日曆ID> <資料夾>` | 比對後印出打算做什麼（階段 3） | 不會 |
 | `gcal-sync logout` | 刪掉本機的 token | 認證管理員 |
 
 權限只要「查看日曆」（`calendar.readonly`），改不了 Google 上的任何東西。
@@ -86,3 +87,38 @@ token 存在認證管理員的 `gcal-sync/google`，`cmdkey /list:gcal-sync*` �
 - **同意畫面取消勾選日曆權限。** `login` 會報錯，不會存一個沒用的 token。
 - **授權被撤銷或管理員擋下內部應用程式。** `fetch` 會說 `invalid_grant`，
   重跑 `login`；被擋就是 plan.md「內部應用程式可能被擋」那條。
+
+## 階段 3：比對（`plan`）
+
+`plan` 抓 Google、讀 Outlook 預設行事曆底下的指定資料夾，印出打算新增、更新、刪除哪些。
+只讀：資料夾不存在也不建立。明細只印日期時段和 Google ID，不印標題地點，每類最多 20 筆。
+
+| Google | Outlook | 動作 |
+|---|---|---|
+| 有 | 沒有 | 新增 |
+| 有，雜湊相同 | 有 | 不動 |
+| 有，雜湊不同 | 有 | 更新 |
+| 沒有 | 有，且在範圍內 | 刪除 |
+| 沒有 | 有，但在範圍外 | 不動 |
+
+另外兩條：Outlook 同一個 Google ID 有兩筆，刪掉後面那筆；Google 回傳重複 ID，整個停止。
+
+刪除保護：要刪超過 10 筆、且超過範圍內一半，就印出原因、結束代碼 1，不寫入。
+任何一頁沒抓成功，整次失敗（結束代碼 2），不會拿抓到一半的結果比對。
+
+結束代碼：0 正常、1 刪除保護擋下、2 出錯。
+
+### 實機驗證
+
+用 stage1 的測試資料夾 `gcal-sync-test`：
+
+1. 資料夾不存在時跑 `plan`：「新增」要等於 `fetch` 的總數，資料夾仍不存在。
+2. `stage1 bulk 30` 塞 30 筆假資料，再跑 `plan`：30 筆都是「Google 上已沒有」，
+   要被刪除保護擋下，`$LASTEXITCODE` 是 1。
+3. 跑 `stage1 read`，筆數仍是 30（`plan` 沒刪）。最後 `stage1 cleanup`。
+
+### 雜湊
+
+只用標題、地點、全天與否、開始、結束算 SHA-256，存在 Outlook 的 `GcalSyncHash`。
+比的是上次寫入時存的雜湊，不是 Outlook 現在的內容：在 Outlook 手動改副本，
+Google 沒變就不會被蓋回去；Google 一改就整筆覆寫。

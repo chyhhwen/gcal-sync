@@ -4,6 +4,9 @@
 //!   gcal-sync logout           刪掉本機存的 token
 //!   gcal-sync calendars        列出你看得到的日曆和 ID
 //!   gcal-sync fetch <日曆ID>   抓整個同步範圍，只印筆數（階段 2 核對用）
+//!   gcal-sync plan <日曆ID> <資料夾>
+//!                              比對 Google 和 Outlook 預設行事曆底下的資料夾，
+//!                              只印打算做什麼，不寫入（階段 3）
 //!
 //! 用戶端設定檔放在 %APPDATA%\gcal-sync\client_secret.json。
 //! 輸出不印行程標題和地點（日曆清單的名稱除外）。
@@ -28,7 +31,10 @@ mod win {
     use gcal_sync::google_http::{self as gh, Http};
     use gcal_sync::secret;
 
-    const USAGE: &str = "用法：gcal-sync login | logout | calendars | fetch <日曆ID>";
+    const USAGE: &str = "用法：gcal-sync login | logout | calendars | fetch <日曆ID>\n\
+                         \x20     gcal-sync plan <日曆ID> <Outlook 資料夾名稱>";
+    /// plan 每一類最多列幾筆明細
+    const DETAIL_LIMIT: usize = 20;
     const PER_DAY_DAYS: i64 = 14;
 
     pub fn run() -> i32 {
@@ -40,6 +46,10 @@ mod win {
             Some("fetch") => match args.get(1) {
                 Some(id) => fetch(id),
                 None => Err(format!("{USAGE}\n日曆 ID 先用 gcal-sync calendars 查")),
+            },
+            Some("plan") => match (args.get(1), args.get(2)) {
+                (Some(id), Some(folder)) => plan(id, folder),
+                _ => Err(USAGE.to_string()),
             },
             _ => Err(USAGE.to_string()),
         };
@@ -161,6 +171,148 @@ mod win {
             eprintln!("有重複的 Google ID，先不要往下做，把這段輸出貼給我。");
             return Ok(1);
         }
+        Ok(0)
+    }
+
+    fn plan(calendar_id: &str, folder_name: &str) -> Result<i32, String> {
+        use gcal_sync::diff::{self, DeleteReason, Existing};
+        use gcal_sync::google::Timing;
+        use gcal_sync::oledate::DateTime;
+        use gcal_sync::outlook::{self, ConnectError, Outlook};
+
+        // 先連 Outlook：沒開就不必去抓 Google
+        let ol = match Outlook::connect() {
+            Ok(o) => o,
+            Err(ConnectError::NotRunning) => {
+                return Err(
+                    "Outlook 沒開，或權限層級和這個終端機不同（不要用系統管理員執行）".into(),
+                )
+            }
+            Err(ConnectError::Com(e)) => return Err(format!("連 Outlook 失敗：{e}")),
+        };
+        let com = |e: gcal_sync::com::ComError| format!("讀 Outlook 失敗：{e}");
+
+        let client = load_client()?;
+        let http = Http::new();
+        let access = gh::access_token(&http, &client, &refresh_token()?)?;
+        let range = Range::around(google::now_utc());
+        let got = gh::fetch_events(&http, &access, calendar_id, &range)?;
+
+        // 只讀：資料夾不存在也不建立
+        let mut existing: Vec<Existing> = Vec::new();
+        let mut unmarked = 0usize;
+        let folder = ol.calendar_subfolder(folder_name, false).map_err(com)?;
+        if let Some(f) = &folder {
+            outlook::scan(f, |_, a| match a.sync_id.filter(|s| !s.is_empty()) {
+                None => unmarked += 1,
+                Some(id) => existing.push(Existing {
+                    sync_id: id,
+                    hash: a.hash.unwrap_or_default(),
+                    title: a.subject,
+                    location: a.location,
+                    timing: if a.all_day {
+                        Timing::AllDay {
+                            start: DateTime::from_ole(a.start),
+                            end: DateTime::from_ole(a.end),
+                        }
+                    } else {
+                        Timing::Timed {
+                            start_utc: DateTime::from_ole(a.start_utc),
+                            end_utc: DateTime::from_ole(a.end_utc),
+                        }
+                    },
+                }),
+            })
+            .map_err(com)?;
+        }
+
+        let p = diff::plan(&got.events, &existing, &range)?;
+        let dup = p
+            .delete
+            .iter()
+            .filter(|(_, r)| *r == DeleteReason::Duplicate)
+            .count();
+
+        println!(
+            "範圍：{} 00:00 到 {} 00:00（台北時間）",
+            ymd(range.first_day),
+            ymd(range.end_day)
+        );
+        println!(
+            "Google：{} 筆（{} 頁，全部成功）",
+            got.events.len(),
+            got.pages
+        );
+        match &folder {
+            None => println!("Outlook「{folder_name}」：資料夾不存在，當成空的（plan 不會建立）"),
+            Some(_) => println!(
+                "Outlook「{folder_name}」：帶標記 {} 筆（範圍內 {}），沒標記 {unmarked} 筆（不會碰）",
+                existing.len(),
+                p.outlook_in_range
+            ),
+        }
+        println!();
+        println!(
+            "打算：新增 {}、更新 {}、刪除 {}（其中重複 {dup}）、不動 {}、範圍外保留 {}",
+            p.create.len(),
+            p.update.len(),
+            p.delete.len(),
+            p.unchanged,
+            p.kept_out_of_range
+        );
+
+        let mut create = p.create.clone();
+        create.sort_by_key(|e| google::local_span(e.timing).0);
+        let mut update = p.update.clone();
+        update.sort_by_key(|(_, e)| google::local_span(e.timing).0);
+
+        let more = |n: usize| {
+            if n > DETAIL_LIMIT {
+                println!("  …還有 {} 筆", n - DETAIL_LIMIT);
+            }
+        };
+        if !create.is_empty() {
+            println!();
+            println!("新增：");
+            for e in create.iter().take(DETAIL_LIMIT) {
+                println!("  {}  {}", diff::describe(e.timing), e.id);
+            }
+            more(create.len());
+        }
+        if !update.is_empty() {
+            println!();
+            println!("更新（改了哪些欄位）：");
+            for (i, e) in update.iter().take(DETAIL_LIMIT) {
+                let fields = diff::changed_fields(e, &existing[*i]);
+                let what = if fields.is_empty() {
+                    "只有雜湊不同".to_string()
+                } else {
+                    fields.join("、")
+                };
+                println!("  {}  {}  {what}", diff::describe(e.timing), e.id);
+            }
+            more(update.len());
+        }
+        if !p.delete.is_empty() {
+            println!();
+            println!("刪除：");
+            for (i, why) in p.delete.iter().take(DETAIL_LIMIT) {
+                let x = &existing[*i];
+                let why = match why {
+                    DeleteReason::GoneFromGoogle => "Google 上已沒有",
+                    DeleteReason::Duplicate => "重複的副本",
+                };
+                println!("  {}  {}  {why}", diff::describe(x.timing), x.sync_id);
+            }
+            more(p.delete.len());
+        }
+        println!();
+        if let Some(msg) = &p.blocked {
+            println!("刪除保護：{msg}");
+            println!("沒有寫入任何東西。");
+            return Ok(1);
+        }
+        println!("沒有寫入任何東西（plan 只讀）。");
         Ok(0)
     }
 
