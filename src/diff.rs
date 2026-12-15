@@ -167,6 +167,16 @@ pub fn changed_fields(e: &Event, x: &Existing) -> Vec<&'static str> {
     out
 }
 
+/// 寫進 Outlook 用的 OLE 日期：(全天與否, 開始, 結束)。
+/// 一般行程是 UTC（寫 `StartUTC`／`EndUTC`）；全天是日期 00:00、不轉時區（寫 `Start`／`End`），
+/// 結束日不含當天，和 Google 一樣。
+pub fn ole_times(t: Timing) -> (bool, f64, f64) {
+    match t {
+        Timing::Timed { start_utc, end_utc } => (false, start_utc.to_ole(), end_utc.to_ole()),
+        Timing::AllDay { start, end } => (true, start.to_ole(), end.to_ole()),
+    }
+}
+
 /// 顯示用：台北時間的日期和時段，不帶標題。
 /// 例：`12-16（三）09:00–10:00`、`12-16（三）23:00–12-17 01:00`、`12-25（五）全天`、
 /// `12-25（五）–12-27 全天`。
@@ -403,6 +413,24 @@ mod tests {
             end: DateTime::new(2027, 6, 13, 0, 0, 0),
         };
         assert!(in_range(last_day, &r));
+    }
+
+    #[test]
+    fn ole_times_keep_utc_and_dates_apart() {
+        use crate::oledate::DateTime as D;
+        // 台北 12-16 09:00 → UTC 01:00，寫進 StartUTC
+        let (all_day, s, e) = ole_times(timed(16, 9));
+        assert!(!all_day);
+        assert_eq!(D::from_ole(s), D::new(2026, 12, 16, 1, 0, 0));
+        assert_eq!(D::from_ole(e), D::new(2026, 12, 16, 2, 0, 0));
+        // 全天 12-25：寫 Start 12-25 00:00、End 12-26 00:00，不減 8 小時
+        let (all_day, s, e) = ole_times(Timing::AllDay {
+            start: D::new(2026, 12, 25, 0, 0, 0),
+            end: D::new(2026, 12, 26, 0, 0, 0),
+        });
+        assert!(all_day);
+        assert_eq!(D::from_ole(s), D::new(2026, 12, 25, 0, 0, 0));
+        assert_eq!(e - s, 1.0);
     }
 
     #[test]

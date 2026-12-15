@@ -7,6 +7,8 @@
 //!   gcal-sync plan <日曆ID> <資料夾>
 //!                              比對 Google 和 Outlook 預設行事曆底下的資料夾，
 //!                              只印打算做什麼，不寫入（階段 3）
+//!   gcal-sync sync <日曆ID> <資料夾>
+//!                              同上，然後實際寫入那個資料夾（階段 4）
 //!
 //! 用戶端設定檔放在 %APPDATA%\gcal-sync\client_secret.json。
 //! 輸出不印行程標題和地點（日曆清單的名稱除外）。
@@ -32,7 +34,7 @@ mod win {
     use gcal_sync::secret;
 
     const USAGE: &str = "用法：gcal-sync login | logout | calendars | fetch <日曆ID>\n\
-                         \x20     gcal-sync plan <日曆ID> <Outlook 資料夾名稱>";
+                         \x20     gcal-sync plan|sync <日曆ID> <Outlook 資料夾名稱>";
     /// plan 每一類最多列幾筆明細
     const DETAIL_LIMIT: usize = 20;
     const PER_DAY_DAYS: i64 = 14;
@@ -47,8 +49,8 @@ mod win {
                 Some(id) => fetch(id),
                 None => Err(format!("{USAGE}\n日曆 ID 先用 gcal-sync calendars 查")),
             },
-            Some("plan") => match (args.get(1), args.get(2)) {
-                (Some(id), Some(folder)) => plan(id, folder),
+            Some(cmd @ ("plan" | "sync")) => match (args.get(1), args.get(2)) {
+                (Some(id), Some(folder)) => plan_or_sync(id, folder, cmd == "sync"),
                 _ => Err(USAGE.to_string()),
             },
             _ => Err(USAGE.to_string()),
@@ -174,11 +176,13 @@ mod win {
         Ok(0)
     }
 
-    fn plan(calendar_id: &str, folder_name: &str) -> Result<i32, String> {
+    /// `write` 為 false 是 plan（只讀），true 是 sync（照比對結果寫入）。
+    fn plan_or_sync(calendar_id: &str, folder_name: &str, write: bool) -> Result<i32, String> {
+        use gcal_sync::com::Dispatch;
         use gcal_sync::diff::{self, DeleteReason, Existing};
-        use gcal_sync::google::Timing;
+        use gcal_sync::google::{Event, Timing};
         use gcal_sync::oledate::DateTime;
-        use gcal_sync::outlook::{self, ConnectError, Outlook};
+        use gcal_sync::outlook::{self, ConnectError, NewAppt, Outlook, When};
 
         // 先連 Outlook：沒開就不必去抓 Google
         let ol = match Outlook::connect() {
@@ -198,30 +202,34 @@ mod win {
         let range = Range::around(google::now_utc());
         let got = gh::fetch_events(&http, &access, calendar_id, &range)?;
 
-        // 只讀：資料夾不存在也不建立
+        // 先只開不建；sync 有東西要新增時才建立
         let mut existing: Vec<Existing> = Vec::new();
+        let mut handles: Vec<Dispatch> = Vec::new();
         let mut unmarked = 0usize;
         let folder = ol.calendar_subfolder(folder_name, false).map_err(com)?;
         if let Some(f) = &folder {
-            outlook::scan(f, |_, a| match a.sync_id.filter(|s| !s.is_empty()) {
+            outlook::scan(f, |item, a| match a.sync_id.filter(|s| !s.is_empty()) {
                 None => unmarked += 1,
-                Some(id) => existing.push(Existing {
-                    sync_id: id,
-                    hash: a.hash.unwrap_or_default(),
-                    title: a.subject,
-                    location: a.location,
-                    timing: if a.all_day {
-                        Timing::AllDay {
-                            start: DateTime::from_ole(a.start),
-                            end: DateTime::from_ole(a.end),
-                        }
-                    } else {
-                        Timing::Timed {
-                            start_utc: DateTime::from_ole(a.start_utc),
-                            end_utc: DateTime::from_ole(a.end_utc),
-                        }
-                    },
-                }),
+                Some(id) => {
+                    handles.push(item.clone());
+                    existing.push(Existing {
+                        sync_id: id,
+                        hash: a.hash.unwrap_or_default(),
+                        title: a.subject,
+                        location: a.location,
+                        timing: if a.all_day {
+                            Timing::AllDay {
+                                start: DateTime::from_ole(a.start),
+                                end: DateTime::from_ole(a.end),
+                            }
+                        } else {
+                            Timing::Timed {
+                                start_utc: DateTime::from_ole(a.start_utc),
+                                end_utc: DateTime::from_ole(a.end_utc),
+                            }
+                        },
+                    })
+                }
             })
             .map_err(com)?;
         }
@@ -244,7 +252,7 @@ mod win {
             got.pages
         );
         match &folder {
-            None => println!("Outlook「{folder_name}」：資料夾不存在，當成空的（plan 不會建立）"),
+            None => println!("Outlook「{folder_name}」：資料夾不存在，當成空的"),
             Some(_) => println!(
                 "Outlook「{folder_name}」：帶標記 {} 筆（範圍內 {}），沒標記 {unmarked} 筆（不會碰）",
                 existing.len(),
@@ -312,7 +320,74 @@ mod win {
             println!("沒有寫入任何東西。");
             return Ok(1);
         }
-        println!("沒有寫入任何東西（plan 只讀）。");
+        if !write {
+            println!("沒有寫入任何東西（plan 只讀）。");
+            return Ok(0);
+        }
+        if p.create.is_empty() && p.update.is_empty() && p.delete.is_empty() {
+            println!("沒有要寫入的。");
+            return Ok(0);
+        }
+
+        // ── 寫入（sync）。順序：更新、新增、刪除。
+        // 中途失敗就停：已寫的都帶標記和雜湊，下次 sync 重新比對會從斷掉的地方接著做。
+        let to_new = |e: &Event| {
+            let (all_day, start, end) = diff::ole_times(e.timing);
+            NewAppt {
+                sync_id: e.id.clone(),
+                hash: diff::content_hash(e),
+                subject: e.title.clone(),
+                location: e.location.clone(),
+                when: if all_day {
+                    When::AllDay { start, end }
+                } else {
+                    When::Timed {
+                        start_utc: start,
+                        end_utc: end,
+                    }
+                },
+            }
+        };
+        let started = Instant::now();
+        let (mut created, mut updated, mut deleted) = (0usize, 0usize, 0usize);
+        let stop =
+            |what: &str, id: &str, e: gcal_sync::com::ComError, c: usize, u: usize, d: usize| {
+                format!(
+                    "{what} {id} 失敗：{e}\n\
+                 已完成：新增 {c}、更新 {u}、刪除 {d}。修好原因後再跑一次 sync，會從這裡接著做。"
+                )
+            };
+
+        for (i, e) in &p.update {
+            outlook::update(&handles[*i], &to_new(e))
+                .map_err(|err| stop("更新", &e.id, err, created, updated, deleted))?;
+            updated += 1;
+        }
+        if !p.create.is_empty() {
+            let target = match &folder {
+                Some(f) => f.clone(),
+                None => ol
+                    .calendar_subfolder(folder_name, true)
+                    .map_err(|e| format!("建立資料夾「{folder_name}」失敗：{e}"))?
+                    .ok_or_else(|| format!("建立資料夾「{folder_name}」失敗"))?,
+            };
+            for e in &p.create {
+                outlook::create(&target, &to_new(e))
+                    .map_err(|err| stop("新增", &e.id, err, created, updated, deleted))?;
+                created += 1;
+            }
+        }
+        for (i, _) in &p.delete {
+            let id = &existing[*i].sync_id;
+            outlook::delete(&handles[*i])
+                .map_err(|err| stop("刪除", id, err, created, updated, deleted))?;
+            deleted += 1;
+        }
+        println!(
+            "已寫入：新增 {created}、更新 {updated}、刪除 {deleted}（{:.1} 秒）。\
+             刪掉的副本在「刪除的郵件」。",
+            started.elapsed().as_secs_f64()
+        );
         Ok(0)
     }
 
