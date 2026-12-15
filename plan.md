@@ -40,6 +40,8 @@ Outlook 內建的「網址訂閱」已經能單向顯示 Google 行程，不用�
 3. 給誰用：放到 GitHub，給下載 exe 的人自己用（12-15）。
    每個人自己建 Google 用戶端（json），雙擊 exe 的設定精靈完成其餘設定。
    只在 IMAP 的 Outlook 上實測過；Exchange、POP 沒試。
+4. 預設同步全部日曆（12-15）：Google 網頁版有勾、讀得到內容的，
+   一個日曆一個資料夾，資料夾描述寫日曆 ID 來對應；取消勾選的資料夾留著不刪。
 
 ## 待確認
 
@@ -89,6 +91,7 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 | `gcal-sync fetch <ID>` | 抓整個範圍，只印筆數（階段 2 核對用） |
 | `gcal-sync plan <ID> <資料夾>` | 只印出打算做什麼，不寫入 |
 | `gcal-sync sync <ID> <資料夾>` | 實際同步 |
+| `gcal-sync plan-all`／`sync-all` | 網頁上有勾的日曆全部，一個日曆一個資料夾 |
 
 ## 同步規則
 

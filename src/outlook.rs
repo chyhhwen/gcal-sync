@@ -91,6 +91,43 @@ impl Outlook {
     }
 }
 
+impl Outlook {
+    /// 預設行事曆底下的所有子資料夾：(資料夾, 名稱, 描述)。只讀。
+    pub fn calendar_subfolders(&self) -> Result<Vec<(Dispatch, String, String)>> {
+        let folders = self.default_calendar()?.get_obj("Folders")?;
+        let count = folders.get_i32("Count")?;
+        let mut out = Vec::with_capacity(count.max(0) as usize);
+        for i in 1..=count {
+            let f = folders.call_obj("Item", &[Var::I4(i)])?;
+            let name = f.get_str("Name")?;
+            let desc = f.get_str("Description")?;
+            out.push((f, name, desc));
+        }
+        Ok(out)
+    }
+
+    /// 在預設行事曆底下建子資料夾，寫入描述，再重新找一次確認描述有存進去。
+    /// 存不進去就回錯，免得下次對不上又建一個新的。
+    pub fn add_calendar_subfolder(&self, name: &str, description: &str) -> Result<Dispatch> {
+        let folders = self.default_calendar()?.get_obj("Folders")?;
+        let added =
+            folders.call_obj("Add", &[Var::Str(name.into()), Var::I4(OL_FOLDER_CALENDAR)])?;
+        added.put("Description", Var::Str(description.into()))?;
+        let again = self
+            .calendar_subfolders()?
+            .into_iter()
+            .find(|(_, n, _)| n == name);
+        match again {
+            Some((f, _, d)) if d == description => Ok(f),
+            _ => Err(ComError {
+                context: format!("資料夾「{name}」的描述"),
+                hresult: 0,
+                message: "寫入後讀不回來，這個 Outlook 資料檔可能存不了資料夾描述".into(),
+            }),
+        }
+    }
+}
+
 fn find_subfolder(parent: &Dispatch, name: &str) -> Result<Option<Dispatch>> {
     let folders = parent.get_obj("Folders")?;
     let count = folders.get_i32("Count")?;

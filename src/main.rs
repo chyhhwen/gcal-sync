@@ -2,6 +2,8 @@
 //!
 //!   gcal-sync                  （雙擊）設定精靈：放 json、授權、選日曆、設排程
 //!   gcal-sync uninstall        刪排程、token、用戶端設定檔
+//!   gcal-sync plan-all | sync-all
+//!                              Google 網頁版有勾的日曆全部，一個日曆一個資料夾
 //!   gcal-sync login            開瀏覽器授權，refresh token 存進 Windows 認證管理員
 //!   gcal-sync logout           刪掉本機存的 token
 //!   gcal-sync calendars        列出你看得到的日曆和 ID
@@ -37,12 +39,14 @@ mod win {
     use gcal_sync::google::{self, Client, Range};
     use gcal_sync::google_http::{self as gh, Http};
     use gcal_sync::setup as su;
+    use gcal_sync::targets;
     use gcal_sync::{runlog, secret};
 
     const USAGE: &str = "用法：gcal-sync            （不帶參數）設定精靈\n\
                          \x20     gcal-sync uninstall  刪排程、token、設定檔\n\
                          \x20     gcal-sync login | logout | calendars | fetch <日曆ID>\n\
-                         \x20     gcal-sync plan|sync <日曆ID> <Outlook 資料夾名稱>";
+                         \x20     gcal-sync plan|sync <日曆ID> <Outlook 資料夾名稱>\n\
+                         \x20     gcal-sync plan-all|sync-all（網頁上有勾的日曆，一個日曆一個資料夾）";
     /// plan 每一類最多列幾筆明細
     const DETAIL_LIMIT: usize = 20;
     const PER_DAY_DAYS: i64 = 14;
@@ -78,8 +82,12 @@ mod win {
                 }
                 _ => Err(USAGE.to_string()),
             },
+            Some("plan-all") => plan_or_sync_all(false, &mut runlog::Record::default()),
+            Some("sync-all") => logged(&[], |rec| plan_or_sync_all(true, rec)),
             Some("sync") => match (args.get(1), args.get(2)) {
-                (Some(id), Some(folder)) => sync_logged(id, folder),
+                (Some(id), Some(folder)) => {
+                    logged(&[id], |rec| plan_or_sync(id, folder, true, rec))
+                }
                 _ => Err(USAGE.to_string()),
             },
             _ => Err(USAGE.to_string()),
@@ -149,7 +157,15 @@ mod win {
         let list = gh::list_calendars(&http, &access)?;
         println!("{} 個日曆（權限、ID、名稱）：", list.len());
         for c in &list {
-            let mark = if c.primary { "  ← 主要日曆" } else { "" };
+            let mut mark = String::new();
+            if c.primary {
+                mark.push_str("  ← 主要日曆");
+            }
+            if !targets::readable(c) {
+                mark.push_str("  （只有忙碌／空閒，讀不到內容）");
+            } else if !c.selected {
+                mark.push_str("  （網頁上沒勾，sync-all 不含）");
+            }
             println!();
             println!("  {}  {}", c.access_role, c.id);
             println!("      {}{mark}", c.summary);
@@ -205,13 +221,17 @@ mod win {
         Ok(0)
     }
 
-    /// sync，不管結果如何都在記錄檔留一筆。記錄檔寫不進去只提醒，不改結束代碼。
-    fn sync_logged(calendar_id: &str, folder_name: &str) -> Result<i32, String> {
+    /// 跑 sync／sync-all，不管結果如何都在記錄檔留一筆。
+    /// 記錄檔寫不進去只提醒，不改結束代碼。
+    fn logged(
+        hide: &[&str],
+        f: impl FnOnce(&mut runlog::Record) -> Result<i32, String>,
+    ) -> Result<i32, String> {
         let started = Instant::now();
         let mut rec = runlog::Record::default();
-        let outcome = plan_or_sync(calendar_id, folder_name, true, &mut rec);
+        let outcome = f(&mut rec);
         rec.field("秒", format!("{:.1}", started.elapsed().as_secs_f64()));
-        let text = rec.render(google::now_utc(), &outcome, &[calendar_id]);
+        let text = rec.render(google::now_utc(), &outcome, hide);
         if let Err(e) =
             runlog::default_dir().and_then(|dir| runlog::append(&dir, google::now_utc(), &text))
         {
@@ -228,13 +248,31 @@ mod win {
         write: bool,
         rec: &mut runlog::Record,
     ) -> Result<i32, String> {
-        use gcal_sync::com::Dispatch;
-        use gcal_sync::diff::{self, DeleteReason, Existing};
-        use gcal_sync::google::{Event, Timing};
-        use gcal_sync::oledate::DateTime;
-        use gcal_sync::outlook::{self, ConnectError, NewAppt, Outlook, When};
+        let ctx = connect(rec)?;
+        // 先只開不建；sync 有東西要新增時才建立
+        let folder = ctx
+            .ol
+            .calendar_subfolder(folder_name, false)
+            .map_err(|e| format!("讀 Outlook 失敗：{e}"))?;
+        let create = || {
+            ctx.ol
+                .calendar_subfolder(folder_name, true)
+                .map_err(|e| format!("建立資料夾「{folder_name}」失敗：{e}"))?
+                .ok_or_else(|| format!("建立資料夾「{folder_name}」失敗"))
+        };
+        sync_folder(&ctx, calendar_id, folder, folder_name, &create, write, rec)
+    }
 
-        // 先連 Outlook：沒開就不必去抓 Google
+    /// 連好的 Outlook 和 Google
+    struct Ctx {
+        ol: gcal_sync::outlook::Outlook,
+        http: Http,
+        access: String,
+    }
+
+    /// 先連 Outlook（沒開就不必去抓 Google），再換 Google 的 access token
+    fn connect(rec: &mut runlog::Record) -> Result<Ctx, String> {
+        use gcal_sync::outlook::{ConnectError, Outlook};
         let ol = match Outlook::connect() {
             Ok(o) => o,
             Err(ConnectError::NotRunning) => {
@@ -245,19 +283,130 @@ mod win {
             }
             Err(ConnectError::Com(e)) => return Err(format!("連 Outlook 失敗：{e}")),
         };
-        let com = |e: gcal_sync::com::ComError| format!("讀 Outlook 失敗：{e}");
-
         let client = load_client()?;
         let http = Http::new();
         let access = gh::access_token(&http, &client, &refresh_token()?)?;
-        let range = Range::around(google::now_utc());
-        let got = gh::fetch_events(&http, &access, calendar_id, &range)?;
+        Ok(Ctx { ol, http, access })
+    }
 
-        // 先只開不建；sync 有東西要新增時才建立
+    /// 全部日曆（Google 網頁版有勾、讀得到的），一個日曆一個資料夾。
+    /// 一個日曆出錯不影響其他的；有錯回 Err，有擋下回 1。
+    fn plan_or_sync_all(write: bool, rec: &mut runlog::Record) -> Result<i32, String> {
+        use gcal_sync::targets::{self, FolderInfo, Placement};
+
+        let ctx = connect(rec)?;
+        let list = gh::list_calendars(&ctx.http, &ctx.access)?;
+        let chosen = targets::sync_targets(&list);
+        if chosen.is_empty() {
+            return Err("Google 網頁版沒有勾任何讀得到內容的日曆。".into());
+        }
+        let subs = ctx
+            .ol
+            .calendar_subfolders()
+            .map_err(|e| format!("讀 Outlook 失敗：{e}"))?;
+        let infos: Vec<FolderInfo> = subs
+            .iter()
+            .map(|(_, n, d)| FolderInfo {
+                name: n.clone(),
+                description: d.clone(),
+            })
+            .collect();
+        let pairs: Vec<(String, String)> = chosen
+            .iter()
+            .map(|c| (c.id.clone(), targets::folder_name_for(c)))
+            .collect();
+        let places = targets::place(&pairs, &infos);
+        let orphans = targets::orphan_count(&pairs, &infos);
+        // 日曆 ID 和名稱都不進記錄檔
+        for (id, _) in &pairs {
+            rec.hide(id);
+        }
+        for f in &infos {
+            rec.hide(&f.name);
+        }
+        for p in &places {
+            if let Placement::New(n) = p {
+                rec.hide(n);
+            }
+        }
+        rec.field("日曆", pairs.len());
+
+        let (mut done, mut blocked, mut failed) = (0usize, 0usize, 0usize);
+        for (n, ((id, _), place)) in pairs.iter().zip(&places).enumerate() {
+            let (folder, name) = match place {
+                Placement::Existing(i) => (Some(subs[*i].0.clone()), subs[*i].1.clone()),
+                Placement::New(name) => (None, name.clone()),
+            };
+            let tag = targets::short_id(id);
+            println!(
+                "════ 日曆 {}/{}（代號 {tag}）→ Outlook「{name}」",
+                n + 1,
+                pairs.len()
+            );
+            println!();
+            let create = || {
+                ctx.ol
+                    .add_calendar_subfolder(&name, &targets::folder_mark(id))
+                    .map_err(|e| format!("建立資料夾失敗：{e}"))
+            };
+            let mut one = runlog::Record::default();
+            let outcome = sync_folder(&ctx, id, folder, &name, &create, write, &mut one);
+            match &outcome {
+                Ok(0) => done += 1,
+                Ok(_) => blocked += 1,
+                Err(e) => {
+                    failed += 1;
+                    println!("{e}");
+                }
+            }
+            for line in one.nested(&format!("日曆 {tag}"), &outcome) {
+                rec.raw_item(line);
+            }
+            println!();
+        }
+        rec.field("完成", done);
+        rec.field("擋下", blocked);
+        rec.field("錯誤", failed);
+        println!(
+            "總計：{} 個日曆，完成 {done}、擋下 {blocked}、出錯 {failed}。",
+            pairs.len()
+        );
+        if orphans > 0 {
+            rec.field("清單外資料夾", orphans);
+            println!(
+                "另有 {orphans} 個資料夾對應的日曆已不在清單裡（網頁上取消勾選或被移除），留著沒動。"
+            );
+        }
+        if failed > 0 {
+            return Err(format!("{failed} 個日曆出錯，其他照常處理。"));
+        }
+        Ok(if blocked > 0 { 1 } else { 0 })
+    }
+
+    /// 比對一個日曆和一個資料夾；`write` 時照結果寫入。
+    /// `folder` 是 None 表示還沒有，要新增時才呼叫 `make_folder` 建立。
+    fn sync_folder(
+        ctx: &Ctx,
+        calendar_id: &str,
+        folder: Option<gcal_sync::com::Dispatch>,
+        folder_name: &str,
+        make_folder: &dyn Fn() -> Result<gcal_sync::com::Dispatch, String>,
+        write: bool,
+        rec: &mut runlog::Record,
+    ) -> Result<i32, String> {
+        use gcal_sync::com::Dispatch;
+        use gcal_sync::diff::{self, DeleteReason, Existing};
+        use gcal_sync::google::{Event, Timing};
+        use gcal_sync::oledate::DateTime;
+        use gcal_sync::outlook::{self, NewAppt, When};
+
+        let com = |e: gcal_sync::com::ComError| format!("讀 Outlook 失敗：{e}");
+        let range = Range::around(google::now_utc());
+        let got = gh::fetch_events(&ctx.http, &ctx.access, calendar_id, &range)?;
+
         let mut existing: Vec<Existing> = Vec::new();
         let mut handles: Vec<Dispatch> = Vec::new();
         let mut unmarked = 0usize;
-        let folder = ol.calendar_subfolder(folder_name, false).map_err(com)?;
         if let Some(f) = &folder {
             outlook::scan(f, |item, a| match a.sync_id.filter(|s| !s.is_empty()) {
                 None => unmarked += 1,
@@ -424,10 +573,7 @@ mod win {
         if !p.create.is_empty() {
             let target = match &folder {
                 Some(f) => f.clone(),
-                None => ol
-                    .calendar_subfolder(folder_name, true)
-                    .map_err(|e| format!("建立資料夾「{folder_name}」失敗：{e}"))?
-                    .ok_or_else(|| format!("建立資料夾「{folder_name}」失敗"))?,
+                None => make_folder()?,
             };
             for e in &p.create {
                 outlook::create(&target, &to_new(e))
@@ -535,57 +681,98 @@ mod win {
         let access = gh::access_token(&http, &client, &refresh_token()?)?;
         println!();
 
-        println!("【3/5】要同步哪一個 Google 日曆");
+        println!("【3/5】要同步哪些 Google 日曆");
         let list = gh::list_calendars(&http, &access)?;
-        if list.is_empty() {
-            return Err("這個帳號看不到任何日曆。".into());
+        // 只給忙碌／空閒的日曆讀不到內容，不列
+        let readable: Vec<&google::CalendarEntry> =
+            list.iter().filter(|c| targets::readable(c)).collect();
+        if readable.is_empty() {
+            return Err("這個帳號看不到任何讀得到內容的日曆。".into());
         }
-        let default = list.iter().position(|c| c.primary);
-        for (i, c) in list.iter().enumerate() {
-            let mark = if c.primary { "（主要日曆）" } else { "" };
+        for (i, c) in readable.iter().enumerate() {
+            let mut mark = String::new();
+            if c.primary {
+                mark.push_str("（主要日曆）");
+            }
+            if !c.selected {
+                mark.push_str("（網頁上沒勾，「全部」不含）");
+            }
             println!("  {}. {}{mark}", i + 1, c.summary);
         }
-        let idx = loop {
-            let hint = match default {
-                Some(d) => format!("輸入編號，直接按 Enter 選 {}：", d + 1),
-                None => "輸入編號：".to_string(),
+        let all_count = readable.iter().filter(|c| c.selected).count();
+        // None = 全部；Some(i) = 只同步第 i 個
+        let choice: Option<usize> = loop {
+            let hint = if all_count > 0 {
+                format!("直接按 Enter 同步全部 {all_count} 個有勾的日曆，或輸入編號只同步一個：")
+            } else {
+                "輸入編號：".to_string()
             };
-            match su::pick_index(&ask(&hint)?, list.len(), default) {
-                Some(i) => break i,
+            let input = ask(&hint)?;
+            if input.is_empty() && all_count > 0 {
+                break None;
+            }
+            match su::pick_index(&input, readable.len(), None) {
+                Some(i) => break Some(i),
                 None => println!("沒有這個編號。"),
             }
         };
-        // 主要日曆用 primary，排程參數裡就不會有電子郵件
-        let cal = if list[idx].primary {
-            "primary".to_string()
-        } else {
-            list[idx].id.clone()
-        };
         println!();
 
-        println!("【4/5】Outlook 裡放副本的資料夾（建在預設行事曆底下）");
-        let folder = loop {
-            let s = ask(&format!(
-                "資料夾名稱，直接按 Enter 用「{}」：",
-                su::DEFAULT_FOLDER
-            ))?;
-            let s = if s.is_empty() {
-                su::DEFAULT_FOLDER.to_string()
-            } else {
-                s
-            };
-            match su::check_folder_name(&s) {
-                Ok(()) => break s,
-                Err(e) => println!("{e}"),
+        // None = 全部；Some((日曆, 資料夾)) = 單一日曆
+        let single: Option<(String, String)> = match choice {
+            None => {
+                println!(
+                    "【4/5】每個日曆在 Outlook 預設行事曆底下各一個資料夾（「Google - 日曆名稱」）"
+                );
+                println!("先比對一次，這一步不會寫入：");
+                println!();
+                let code = plan_or_sync_all(false, &mut runlog::Record::default())?;
+                if code != 0 {
+                    println!("有日曆被刪除保護擋下，先看上面的原因，處理好再重新執行。");
+                    return Ok(code);
+                }
+                None
+            }
+            Some(i) => {
+                let c = readable[i];
+                // 主要日曆用 primary，排程參數裡就不會有電子郵件
+                let cal = if c.primary {
+                    "primary".to_string()
+                } else {
+                    c.id.clone()
+                };
+                println!("【4/5】Outlook 裡放副本的資料夾（建在預設行事曆底下）");
+                let folder = loop {
+                    let s = ask(&format!(
+                        "資料夾名稱，直接按 Enter 用「{}」：",
+                        su::DEFAULT_FOLDER
+                    ))?;
+                    let s = if s.is_empty() {
+                        su::DEFAULT_FOLDER.to_string()
+                    } else {
+                        s
+                    };
+                    match su::check_folder_name(&s) {
+                        Ok(()) => break s,
+                        Err(e) => println!("{e}"),
+                    }
+                };
+                println!();
+                println!("先比對一次，這一步不會寫入：");
+                println!();
+                let code = plan_or_sync(&cal, &folder, false, &mut runlog::Record::default())?;
+                if code != 0 {
+                    return Ok(code);
+                }
+                Some((cal, folder))
             }
         };
-        println!();
-        println!("先比對一次，這一步不會寫入：");
-        println!();
-        let code = plan_or_sync(&cal, &folder, false, &mut runlog::Record::default())?;
-        if code != 0 {
-            return Ok(code);
-        }
+        let task_args = match &single {
+            None => "sync-all".to_string(),
+            Some((cal, folder)) => {
+                format!("sync {} {}", su::quote_arg(cal), su::quote_arg(folder))
+            }
+        };
         println!();
         let go = ask("要照上面寫入 Outlook，並設定每 10 分鐘自動同步嗎？輸入 y 確定：")?;
         if !su::is_yes(&go) {
@@ -597,13 +784,16 @@ mod win {
         println!("【5/5】安裝、第一次同步、設定排程");
         let bin = install_exes()?;
         println!();
-        let code = sync_logged(&cal, &folder)?;
+        // 第一次同步，和排程之後跑的一樣
+        let code = match &single {
+            None => logged(&[], |rec| plan_or_sync_all(true, rec))?,
+            Some((cal, folder)) => logged(&[cal], |rec| plan_or_sync(cal, folder, true, rec))?,
+        };
         if code != 0 {
             return Ok(code);
         }
         println!();
-        let args = format!("sync {} {}", su::quote_arg(&cal), su::quote_arg(&folder));
-        register_task(&bin.join("gcal-sync-task.exe"), &args)?;
+        register_task(&bin.join("gcal-sync-task.exe"), &task_args)?;
         println!();
         println!("完成。之後只要你登入、Outlook 開著，每 10 分鐘會自動同步一次。");
         println!("記錄檔：{}", runlog::default_dir()?.display());

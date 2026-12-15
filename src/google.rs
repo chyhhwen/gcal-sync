@@ -408,7 +408,7 @@ pub fn calendar_list_url(page_token: Option<&str>) -> String {
         ("maxResults", "250"),
         (
             "fields",
-            "nextPageToken,items(id,summary,accessRole,primary)",
+            "nextPageToken,items(id,summary,accessRole,primary,selected)",
         ),
     ];
     if let Some(t) = page_token {
@@ -461,6 +461,9 @@ pub struct CalendarEntry {
     pub access_role: String,
     #[serde(default)]
     pub primary: bool,
+    /// 網頁版左邊有勾起來（顯示中）
+    #[serde(default)]
+    pub selected: bool,
 }
 
 #[derive(Debug, Deserialize)]

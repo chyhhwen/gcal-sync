@@ -16,6 +16,8 @@ pub struct Record {
     items: Vec<String>,
     /// Outlook 沒開這類「本來就會發生」的情況，結果寫「略過」不寫「錯誤」
     pub skipped: bool,
+    /// 寫出前要換成「<日曆>」的字串（日曆 ID、名稱）
+    hidden: Vec<String>,
 }
 
 impl Record {
@@ -26,6 +28,44 @@ impl Record {
     /// 一筆明細，例如 `item("新增", id)`
     pub fn item(&mut self, action: &str, id: &str) {
         self.items.push(format!("{action} {id}"));
+    }
+
+    /// 這個字串不能出現在記錄檔
+    pub fn hide(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.hidden.push(s.to_string());
+        }
+    }
+
+    /// 原樣加一行明細（sync-all 用來放每個日曆的結果）
+    pub fn raw_item(&mut self, line: String) {
+        self.items.push(line);
+    }
+
+    /// sync-all 裡一個日曆的結果：第一行「標籤 結果=… 欄位…」，其餘是縮排的明細。
+    pub fn nested(&self, label: &str, outcome: &Result<i32, String>) -> Vec<String> {
+        let mut first = format!("{label} 結果={}", self.result_word(outcome));
+        for (k, v) in &self.fields {
+            first.push_str(&format!(" {k}={v}"));
+        }
+        let mut out = vec![one_line(&first)];
+        for it in &self.items {
+            out.push(format!("  {}", one_line(it)));
+        }
+        if let Err(msg) = outcome {
+            out.push(format!("  原因：{}", one_line(msg)));
+        }
+        out
+    }
+
+    fn result_word(&self, outcome: &Result<i32, String>) -> String {
+        match outcome {
+            Ok(0) => "完成".to_string(),
+            Ok(1) => "擋下".to_string(),
+            Ok(n) => format!("結束代碼{n}"),
+            Err(_) if self.skipped => "略過".to_string(),
+            Err(_) => "錯誤".to_string(),
+        }
     }
 
     /// 組成要寫進檔案的文字（含結尾換行）。
@@ -39,13 +79,7 @@ impl Record {
         hide: &[&str],
     ) -> String {
         let local = now_utc.add_seconds(TAIPEI_OFFSET_SECS);
-        let result = match outcome {
-            Ok(0) => "完成".to_string(),
-            Ok(1) => "擋下".to_string(),
-            Ok(n) => format!("結束代碼{n}"),
-            Err(_) if self.skipped => "略過".to_string(),
-            Err(_) => "錯誤".to_string(),
-        };
+        let result = self.result_word(outcome);
         let mut line = format!("{} 結果={result}", stamp(local));
         for (k, v) in &self.fields {
             line.push_str(&format!(" {k}={v}"));
@@ -54,6 +88,9 @@ impl Record {
         out.push('\n');
         for it in &self.items {
             out.push_str("  ");
+            // 保留開頭縮排（sync-all 的日曆明細多縮兩格）
+            let lead = it.len() - it.trim_start().len();
+            out.push_str(&it[..lead]);
             out.push_str(&one_line(it));
             out.push('\n');
         }
@@ -62,7 +99,11 @@ impl Record {
             out.push_str(&one_line(msg));
             out.push('\n');
         }
-        scrub(&out, hide)
+        let mut all: Vec<&str> = hide.to_vec();
+        all.extend(self.hidden.iter().map(String::as_str));
+        // 長的先換，免得短的先換掉長字串的一部分
+        all.sort_by_key(|h| std::cmp::Reverse(h.len()));
+        scrub(&out, &all)
     }
 }
 
@@ -173,6 +214,33 @@ mod tests {
         assert_eq!(s.matches("<日曆>").count(), 2);
         // 空字串不能把整段換掉
         assert!(r.render(utc(), &err, &[""]).contains("someone"));
+    }
+
+    #[test]
+    fn nested_calendar_lines() {
+        let mut one = Record::default();
+        one.field("google", 3);
+        one.item("新增", "e1");
+        let mut all = Record::default();
+        all.field("日曆", 2);
+        for line in one.nested("日曆 ab12cd34", &Ok(0)) {
+            all.raw_item(line);
+        }
+        let two = Record::default();
+        for line in two.nested("日曆 99999999", &Err("壞了 cal@x.com".into())) {
+            all.raw_item(line);
+        }
+        all.hide("cal@x.com");
+        let s = all.render(utc(), &Err("1 個日曆出錯".into()), &[]);
+        assert_eq!(
+            s,
+            "2026-12-15 12:30:05 結果=錯誤 日曆=2\n\
+             \x20 日曆 ab12cd34 結果=完成 google=3\n\
+             \x20   新增 e1\n\
+             \x20 日曆 99999999 結果=錯誤\n\
+             \x20   原因：壞了 <日曆>\n\
+             \x20 原因：1 個日曆出錯\n"
+        );
     }
 
     #[test]
