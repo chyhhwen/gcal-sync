@@ -37,10 +37,13 @@ Outlook 內建的「網址訂閱」已經能單向顯示 Google 行程，不用�
    行事曆在本機「僅限此電腦」，IMAP 不會把它傳回 Google，
    專用資料夾開在同一個資料檔。
 2. Google 帳號：公司 Workspace。OAuth 專案設「內部」（見「地雷」）。
+3. 給誰用：放到 GitHub，給下載 exe 的人自己用（12-15）。
+   每個人自己建 Google 用戶端（json），雙擊 exe 的設定精靈完成其餘設定。
+   只在 IMAP 的 Outlook 上實測過；Exchange、POP 沒試。
 
 ## 待確認
 
-1. 給幾個人用？只有自己用，階段 5 可以簡化。
+1. 給幾個人用？已確認，見上面第 3 點。
 2. 行程的「說明」要不要帶過去？裡面可能有會議連結或客人資料。
    確認前預設不帶。
 
@@ -79,6 +82,8 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 
 | 指令 | 作用 |
 |---|---|
+| `gcal-sync`（雙擊） | 設定精靈 |
+| `gcal-sync uninstall` | 刪排程、token、設定檔 |
 | `gcal-sync login` | 開瀏覽器授權，存 token |
 | `gcal-sync calendars` | 列出日曆和 ID |
 | `gcal-sync fetch <ID>` | 抓整個範圍，只印筆數（階段 2 核對用） |
@@ -157,6 +162,8 @@ Google Calendar API ──讀──> 比對 ──寫──> Outlook 專用資�
 - [ ] 連續一週核對記錄檔
 - [x] 寫移除步驟：刪排程、刪專用資料夾、撤銷 Google 授權（12-15，見 README）
 
+雙擊 `gcal-sync.exe`（不帶參數）是設定精靈，會放 json、授權、選日曆、先比對、再設排程；
+`gcal-sync uninstall` 移除。給下載 exe 的人自己用，各自建 Google 用戶端。
 排程用 `gcal-sync-task.exe` 啟動（不跳視窗）；`sync` 的記錄檔在
 `%LOCALAPPDATA%\gcal-sync\logs`，一個月一個檔。
 

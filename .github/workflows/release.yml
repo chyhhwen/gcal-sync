@@ -1,0 +1,38 @@
+# 推 v 開頭的 tag（例如 v0.1.0）時，在 Windows 上測試、建置，
+# 把兩個 exe 和 README 打包成 zip 掛到 GitHub Release。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 測試
+        run: cargo test --locked
+
+      - name: 建置
+        run: cargo build --release --locked
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $files = @(
+            "target/release/gcal-sync.exe",
+            "target/release/gcal-sync-task.exe",
+            "README.md"
+          )
+          Compress-Archive -Path $files -DestinationPath gcal-sync-windows.zip
+
+      - name: 建立 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME gcal-sync-windows.zip --generate-notes

@@ -1,7 +1,71 @@
 # gcal-sync
 
-Google 日曆 → 傳統版 Outlook 2024 單向同步。計畫見 `plan.md`。
-目前做到階段 4：能讀寫 Outlook 行事曆（stage1）、授權並抓 Google 行程、比對並寫入專用資料夾（gcal-sync）。
+Google 日曆 → 傳統版 Outlook 單向同步（Windows）。開發計畫見 `plan.md`。
+
+## 使用（下載 exe 的人）
+
+需要：Windows、傳統版 Outlook、Google 帳號，以及一組你自己建的 Google 用戶端（免費，第 1 步）。
+
+### 1. 建 Google 用戶端（只做一次）
+
+1. 到 Google Cloud 主控台建一個專案。
+2. 「API 和服務 → 程式庫」搜尋 Google Calendar API，按「啟用」。
+3. 「Google Auth Platform → 品牌宣傳」填應用程式名稱和支援信箱。
+4. 「目標對象」：
+   - **公司 Workspace 帳號：** 選「內部」。
+   - **個人 Gmail：** 只能選「外部」，接著按「發布應用程式」改成正式版。
+     停在「測試中」的話，授權 7 天就過期，要重新授權。
+     正式版沒送 Google 審核，授權時會看到「Google 尚未驗證這個應用程式」，
+     按「進階」→「前往…」繼續。這只是沒送審，自己用沒影響（上限 100 人）。
+5. 「用戶端 → 建立用戶端」，類型選「電腦版應用程式」，建立後按「下載 JSON」。
+
+### 2. 下載、執行
+
+1. 到 GitHub 的 Releases 下載 `gcal-sync-windows.zip`，解壓縮。兩個 exe 要在同一個資料夾。
+2. 先開 Outlook，再雙擊 `gcal-sync.exe`。
+   出現「Windows 已保護您的電腦」時，按「其他資訊」→「仍要執行」（程式沒有數位簽章）。
+3. 照畫面提示：把第 1 步的 JSON 拖進視窗 → 瀏覽器授權 → 選日曆 → 取資料夾名稱
+   → 看比對結果 → 輸入 `y`。
+
+設定精靈會：
+
+- 把 JSON 存到 `%APPDATA%\gcal-sync`，授權 token 存進 Windows 認證管理員
+- 把兩個 exe 複製到 `%LOCALAPPDATA%\gcal-sync\bin`，馬上同步一次
+- 建立排程 `gcal-sync`：每 10 分鐘、只在你登入時、一般權限，筆電用電池也照跑
+
+中途關掉沒關係，再雙擊一次，做過的步驟會跳過。要換日曆或資料夾，也是再雙擊一次。
+
+### 會做什麼、不會做什麼
+
+- 只讀 Google（權限只有「查看日曆」），改不了 Google 上的任何東西。
+- 只寫 Outlook 裡那個專用資料夾，只動它自己建的副本；你手動加的行程不會碰。
+- 範圍是今天往前 30 天到往後 180 天，只帶標題、地點、時間，不帶說明和與會者。
+- 一次要刪超過 10 筆、而且超過一半時，整次不寫入，記錄「擋下」。
+- 在 Outlook 改副本，等 Google 那筆有變動時會被蓋回去。
+- 日期範圍和記錄檔用台北時間（UTC+8）。
+
+### 記錄檔
+
+在 `%LOCALAPPDATA%\gcal-sync\logs`，一個月一個檔，只有結果、筆數、Google ID。
+「結果」的意思見下面「階段 5」的表。
+
+### 移除
+
+```powershell
+& "$env:LOCALAPPDATA\gcal-sync\bin\gcal-sync.exe" uninstall
+```
+
+它會刪排程、token、JSON，再列出三件要手動做的事（刪 Outlook 資料夾、
+到 Google 帳戶撤銷授權、刪 `%LOCALAPPDATA%\gcal-sync`）。
+
+### 發布新版（維護者）
+
+推 `v` 開頭的 tag，GitHub Actions 會在 Windows 上測試、建置，打包成 zip 掛到 Release：
+
+```
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## 建置
 
@@ -11,7 +75,8 @@ Google 日曆 → 傳統版 Outlook 2024 單向同步。計畫見 `plan.md`。
 cargo build --release
 ```
 
-建出兩個程式：`target\release\stage1.exe`、`target\release\gcal-sync.exe`。
+建出三個程式：`stage1.exe`（階段 1 測試用）、`gcal-sync.exe`、`gcal-sync-task.exe`，
+都在 `target\release`。
 
 ## 階段 1 指令
 

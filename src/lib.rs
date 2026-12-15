@@ -8,6 +8,7 @@ pub mod oledate;
 pub mod runlog;
 #[cfg(windows)]
 pub mod secret;
+pub mod setup;
 
 #[cfg(windows)]
 pub mod com;

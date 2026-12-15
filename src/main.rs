@@ -1,5 +1,7 @@
 //! gcal-sync：Google 日曆 → 傳統版 Outlook 單向同步。
 //!
+//!   gcal-sync                  （雙擊）設定精靈：放 json、授權、選日曆、設排程
+//!   gcal-sync uninstall        刪排程、token、用戶端設定檔
 //!   gcal-sync login            開瀏覽器授權，refresh token 存進 Windows 認證管理員
 //!   gcal-sync logout           刪掉本機存的 token
 //!   gcal-sync calendars        列出你看得到的日曆和 ID
@@ -27,14 +29,19 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
-    use std::path::PathBuf;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use gcal_sync::google::{self, Client, Range};
     use gcal_sync::google_http::{self as gh, Http};
+    use gcal_sync::setup as su;
     use gcal_sync::{runlog, secret};
 
-    const USAGE: &str = "用法：gcal-sync login | logout | calendars | fetch <日曆ID>\n\
+    const USAGE: &str = "用法：gcal-sync            （不帶參數）設定精靈\n\
+                         \x20     gcal-sync uninstall  刪排程、token、設定檔\n\
+                         \x20     gcal-sync login | logout | calendars | fetch <日曆ID>\n\
                          \x20     gcal-sync plan|sync <日曆ID> <Outlook 資料夾名稱>";
     /// plan 每一類最多列幾筆明細
     const DETAIL_LIMIT: usize = 20;
@@ -42,7 +49,22 @@ mod win {
 
     pub fn run() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        // 雙擊 exe：跑設定精靈，結束前停住，視窗才不會一閃就關掉
+        if args.is_empty() {
+            let code = match setup() {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!();
+                    eprintln!("{msg}");
+                    2
+                }
+            };
+            pause();
+            return code;
+        }
         let result = match args.first().map(String::as_str) {
+            Some("setup") => setup(),
+            Some("uninstall") => uninstall(),
             Some("login") => login(),
             Some("logout") => logout(),
             Some("calendars") => calendars(),
@@ -429,6 +451,265 @@ mod win {
              刪掉的副本在「刪除的郵件」。",
             started.elapsed().as_secs_f64()
         );
+        Ok(0)
+    }
+
+    fn pause() {
+        print!("\n按 Enter 關閉視窗…");
+        let _ = io::stdout().flush();
+        let mut s = String::new();
+        let _ = io::stdin().read_line(&mut s);
+    }
+
+    /// 印出提示、讀一行。輸入結束（例如按 Ctrl+Z）就停止。
+    fn ask(prompt: &str) -> Result<String, String> {
+        print!("{prompt}");
+        let _ = io::stdout().flush();
+        let mut s = String::new();
+        match io::stdin().read_line(&mut s) {
+            Ok(0) => Err("沒有輸入，停止設定。".into()),
+            Ok(_) => Ok(s.trim().to_string()),
+            Err(e) => Err(format!("讀不到輸入：{e}")),
+        }
+    }
+
+    /// 設定精靈：放 json → 授權 → 選日曆 → 選資料夾並先比對 → 寫入並設排程。
+    /// 做過的步驟再跑會跳過，所以中途關掉重開沒關係。
+    fn setup() -> Result<i32, String> {
+        println!("gcal-sync 設定：Google 日曆 → 傳統版 Outlook 單向同步");
+        println!("隨時可以關掉視窗中止；做過的步驟，下次會跳過。");
+        println!();
+
+        println!("【1/5】Google 用戶端設定檔（client_secret.json）");
+        let dir = config_dir()?;
+        let path = dir.join("client_secret.json");
+        let need = match load_client() {
+            Ok(_) => {
+                println!("已經有了。");
+                su::is_yes(&ask("要換成另一個嗎？輸入 y 換，直接按 Enter 沿用：")?)
+            }
+            Err(_) => true,
+        };
+        if need {
+            loop {
+                let line = ask("把從 Google Cloud 下載的 JSON 檔拖進這個視窗，再按 Enter：")?;
+                let p = su::clean_dropped_path(&line);
+                if p.is_empty() {
+                    return Err("沒有給檔案，停止設定。".into());
+                }
+                let text = match std::fs::read_to_string(&p) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        println!("讀不到這個檔案：{e}");
+                        continue;
+                    }
+                };
+                if let Err(e) = google::parse_client_secret(&text) {
+                    println!("{e}");
+                    continue;
+                }
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+                std::fs::write(&path, text)
+                    .map_err(|e| format!("寫不進 {}：{e}", path.display()))?;
+                // 換了用戶端，舊的 token 就不能用了
+                secret::delete()?;
+                println!("已存到 {}", path.display());
+                break;
+            }
+        }
+        println!();
+
+        println!("【2/5】Google 授權（只要「查看日曆」的權限）");
+        let client = load_client()?;
+        let http = Http::new();
+        let authorized = refresh_token()
+            .ok()
+            .is_some_and(|t| gh::access_token(&http, &client, &t).is_ok());
+        if authorized {
+            println!("已經授權過了。");
+        } else {
+            println!("等一下會開瀏覽器，用你的 Google 帳號同意。");
+            login()?;
+        }
+        let access = gh::access_token(&http, &client, &refresh_token()?)?;
+        println!();
+
+        println!("【3/5】要同步哪一個 Google 日曆");
+        let list = gh::list_calendars(&http, &access)?;
+        if list.is_empty() {
+            return Err("這個帳號看不到任何日曆。".into());
+        }
+        let default = list.iter().position(|c| c.primary);
+        for (i, c) in list.iter().enumerate() {
+            let mark = if c.primary { "（主要日曆）" } else { "" };
+            println!("  {}. {}{mark}", i + 1, c.summary);
+        }
+        let idx = loop {
+            let hint = match default {
+                Some(d) => format!("輸入編號，直接按 Enter 選 {}：", d + 1),
+                None => "輸入編號：".to_string(),
+            };
+            match su::pick_index(&ask(&hint)?, list.len(), default) {
+                Some(i) => break i,
+                None => println!("沒有這個編號。"),
+            }
+        };
+        // 主要日曆用 primary，排程參數裡就不會有電子郵件
+        let cal = if list[idx].primary {
+            "primary".to_string()
+        } else {
+            list[idx].id.clone()
+        };
+        println!();
+
+        println!("【4/5】Outlook 裡放副本的資料夾（建在預設行事曆底下）");
+        let folder = loop {
+            let s = ask(&format!(
+                "資料夾名稱，直接按 Enter 用「{}」：",
+                su::DEFAULT_FOLDER
+            ))?;
+            let s = if s.is_empty() {
+                su::DEFAULT_FOLDER.to_string()
+            } else {
+                s
+            };
+            match su::check_folder_name(&s) {
+                Ok(()) => break s,
+                Err(e) => println!("{e}"),
+            }
+        };
+        println!();
+        println!("先比對一次，這一步不會寫入：");
+        println!();
+        let code = plan_or_sync(&cal, &folder, false, &mut runlog::Record::default())?;
+        if code != 0 {
+            return Ok(code);
+        }
+        println!();
+        let go = ask("要照上面寫入 Outlook，並設定每 10 分鐘自動同步嗎？輸入 y 確定：")?;
+        if !su::is_yes(&go) {
+            println!("沒有寫入，也沒有設定排程。");
+            return Ok(0);
+        }
+        println!();
+
+        println!("【5/5】安裝、第一次同步、設定排程");
+        let bin = install_exes()?;
+        println!();
+        let code = sync_logged(&cal, &folder)?;
+        if code != 0 {
+            return Ok(code);
+        }
+        println!();
+        let args = format!("sync {} {}", su::quote_arg(&cal), su::quote_arg(&folder));
+        register_task(&bin.join("gcal-sync-task.exe"), &args)?;
+        println!();
+        println!("完成。之後只要你登入、Outlook 開著，每 10 分鐘會自動同步一次。");
+        println!("記錄檔：{}", runlog::default_dir()?.display());
+        println!("要移除：{} uninstall", bin.join("gcal-sync.exe").display());
+        Ok(0)
+    }
+
+    /// 兩個 exe 複製到 %LOCALAPPDATA%\gcal-sync\bin（已經在那裡就不動）
+    fn install_exes() -> Result<PathBuf, String> {
+        let base = std::env::var_os("LOCALAPPDATA").ok_or("找不到 %LOCALAPPDATA%")?;
+        let bin = PathBuf::from(base).join("gcal-sync").join("bin");
+        let me = std::env::current_exe().map_err(|e| format!("找不到自己的位置：{e}"))?;
+        let here = me.parent().ok_or("找不到自己所在的資料夾")?;
+        let task_src = here.join("gcal-sync-task.exe");
+        if !task_src.exists() {
+            return Err(format!(
+                "{} 裡找不到 gcal-sync-task.exe。zip 裡的兩個 exe 要放在同一個資料夾。",
+                here.display()
+            ));
+        }
+        let same = match (here.canonicalize(), bin.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            println!("程式已經在 {}", bin.display());
+            return Ok(bin);
+        }
+        std::fs::create_dir_all(&bin).map_err(|e| format!("建不了 {}：{e}", bin.display()))?;
+        let copy = |from: &Path, name: &str| {
+            std::fs::copy(from, bin.join(name)).map_err(|e| {
+                format!("複製 {name} 失敗：{e}\n排程可能正好在跑，等幾秒再重新執行一次。")
+            })
+        };
+        copy(&me, "gcal-sync.exe")?;
+        copy(&task_src, "gcal-sync-task.exe")?;
+        println!("程式已複製到 {}", bin.display());
+        Ok(bin)
+    }
+
+    /// 用 schtasks 匯入排程 XML（同名的會被取代）
+    fn register_task(exe: &Path, args: &str) -> Result<(), String> {
+        let name = std::env::var("USERNAME").map_err(|_| "找不到 %USERNAME%")?;
+        let user = match std::env::var("USERDOMAIN") {
+            Ok(d) if !d.is_empty() => format!("{d}\\{name}"),
+            _ => name,
+        };
+        let xml = su::task_xml(&exe.to_string_lossy(), args, &user);
+        let tmp = std::env::temp_dir().join("gcal-sync-task.xml");
+        std::fs::write(&tmp, su::utf16le_with_bom(&xml))
+            .map_err(|e| format!("寫不進 {}：{e}", tmp.display()))?;
+        let st = Command::new("schtasks")
+            .args(["/Create", "/TN", su::TASK_NAME, "/XML"])
+            .arg(&tmp)
+            .arg("/F")
+            .stdout(Stdio::null())
+            .status();
+        let _ = std::fs::remove_file(&tmp);
+        match st {
+            Ok(s) if s.success() => {
+                println!(
+                    "已建立排程「{}」：每 10 分鐘、只在你登入時、一般權限。",
+                    su::TASK_NAME
+                );
+                Ok(())
+            }
+            Ok(s) => Err(format!("建立排程失敗（schtasks 結束代碼 {:?}）", s.code())),
+            Err(e) => Err(format!("執行不了 schtasks：{e}")),
+        }
+    }
+
+    /// 刪排程、token、用戶端設定檔；其餘印出來讓使用者手動做
+    fn uninstall() -> Result<i32, String> {
+        let st = Command::new("schtasks")
+            .args(["/Delete", "/TN", su::TASK_NAME, "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match st {
+            Ok(s) if s.success() => println!("已刪除排程「{}」。", su::TASK_NAME),
+            _ => println!(
+                "沒有刪到排程「{}」（本來就沒有，或要到工作排程器手動刪）。",
+                su::TASK_NAME
+            ),
+        }
+        if secret::delete()? {
+            println!("已刪除本機的 token（{}）。", secret::TARGET);
+        }
+        let dir = config_dir()?;
+        let path = dir.join("client_secret.json");
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("刪不掉 {}：{e}", path.display()))?;
+            let _ = std::fs::remove_dir(&dir); // 空了才會刪掉
+            println!("已刪除 {}", path.display());
+        }
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        println!();
+        println!("還要手動做：");
+        println!("  1. Outlook：行事曆清單裡，對同步用的資料夾按右鍵刪除。");
+        println!("  2. Google 帳戶 →「安全性」→「第三方應用程式和服務」，移除這個程式。");
+        if let Some(b) = base {
+            println!(
+                "  3. 關掉這個視窗後，刪除 {}（程式和記錄檔）。",
+                b.join("gcal-sync").display()
+            );
+        }
         Ok(0)
     }
 
